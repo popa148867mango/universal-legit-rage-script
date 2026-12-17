@@ -9,9 +9,12 @@ local camera = workspace.CurrentCamera
 local mouse = player:GetMouse()
 
 local CONFIG = {
-	-- Rage (Flick Aim + Spinbot)
-	RageEnabled = false,
-	SpinEnabled = true,
+	-- Rage (Независимые модули)
+	FlickAimEnabled = false,
+	SpinEnabled = false,
+	FakeLookDown = false,
+	ThirdPersonEnabled = false,
+
 	TargetPlayers = true,
 	TargetNPCs = true,
 	MaxRange = math.huge,
@@ -39,8 +42,19 @@ local CONFIG = {
 	ClickHoldDuration = 0.025,
 	FlickReturnDelay = 0.25,
 	FlickCooldownPerTarget = 1.0,
-	FakeLookDown = true,
 	FakeDownAngleDeg = 75,
+
+	-- Rage Movement (Speed & Bhop)
+	SpeedEnabled = false,
+	SpeedValue = 32,
+	SpeedMethod = "WalkSpeed",
+
+	BhopEnabled = false,
+	BhopMinSpeed = 18,
+	BhopMaxSpeed = 65,
+	BhopIncrement = 3.5,
+	BhopAutoJump = true,
+	BhopResetOnStop = true,
 
 	-- Legit (Triggerbot)
 	TriggerEnabled = false,
@@ -50,6 +64,19 @@ local CONFIG = {
 	TriggerNPCs = true,
 	TriggerHeadOnly = false,
 	TriggerWallCheck = true,
+
+	-- Legit (Aim Assist)
+	LegitAimEnabled = false,
+	LegitAimPlayers = true,
+	LegitAimNPCs = true,
+	LegitAimWallCheck = true,
+	LegitAimFov = 120,
+	LegitAimSmooth = 0.18,
+	LegitMultipointScale = 0.65,
+	LegitPointHoldMs = 120,
+	LegitJitterStrength = 0.12,
+	LegitJitterSpeed = 28,
+	LegitAimRequireHold = true,
 
 	-- Visuals & ESP
 	EspEnabled = true,
@@ -61,7 +88,7 @@ local CONFIG = {
 	EspTracers = true,
 	EspHeadDot = true,
 	EspNames = true,
-	EspTracerOrigin = "Bottom", -- "Bottom", "Center", "Mouse"
+	EspTracerOrigin = "Bottom",
 	EspFillTransparency = 0.65,
 	EspOutlineTransparency = 0,
 	EspTextSize = 13,
@@ -93,6 +120,7 @@ local CONFIG = {
 
 local FAKE_DOWN_ANGLE_RAD = math.rad(CONFIG.FakeDownAngleDeg)
 local HAS_DRAWING = (type(Drawing) == "table" or type(Drawing) == "userdata") and type(Drawing.new) == "function"
+local DEFAULT_WALK_SPEED = 16
 
 local spinAngle = 0
 local lastClick = 0
@@ -108,6 +136,15 @@ local flickCooldowns = {}
 local triggerHoverStart = 0
 local lastTriggerTarget = nil
 
+local legitCurrentTarget = nil
+local legitCurrentPointOffset = Vector3.zero
+local legitCurrentPartName = "UpperTorso"
+local legitNextSwitchTime = 0
+
+local currentBhopSpeed = CONFIG.BhopMinSpeed
+local wasGroundedLastFrame = true
+local speedWasActive = false
+
 local lastCleanupTime = 0
 local lastNpcScanTime = 0
 local lastEspUpdateTime = 0
@@ -119,6 +156,15 @@ local drawingObjects = {}
 
 local sharedRayParams = RaycastParams.new()
 sharedRayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local BODY_PARTS_POOL = {
+	"Head",
+	"UpperTorso", "Torso",
+	"LowerTorso",
+	"LeftUpperArm", "RightUpperArm", "Left Arm", "Right Arm",
+	"LeftUpperLeg", "RightUpperLeg", "Left Leg", "Right Leg",
+	"HumanoidRootPart"
+}
 
 local function hasDeadFlag(instance)
 	if not instance then return false end
@@ -425,26 +471,6 @@ local function updatePlayerAimAnalysis(plr, dt, allChars)
 	return data
 end
 
--- ============================================================================
--- VISUALS: 3D HIGHLIGHT + 2D BOXES, TRACERS, HEALTHBAR, HEAD DOT
--- ============================================================================
-local function removeESP(model)
-	local entry = espObjects[model]
-	if entry then
-		if entry.highlight then entry.highlight:Destroy() end
-		if entry.billboard then entry.billboard:Destroy() end
-		espObjects[model] = nil
-	end
-
-	local dEntry = drawingObjects[model]
-	if dEntry then
-		for _, obj in pairs(dEntry) do
-			pcall(function() obj:Remove() end)
-		end
-		drawingObjects[model] = nil
-	end
-end
-
 local function createDrawingEntry()
 	local boxOutline = Drawing.new("Square")
 	boxOutline.Thickness = 3
@@ -718,78 +744,121 @@ local function updateESP(allChars, myRoot, now)
 		end
 	end
 end
-
--- ============================================================================
--- CAMERA & MOVEMENT
--- ============================================================================
-local function applyThirdPersonNoClipCamera(hum, force)
-	if not cameraConfigured or force then
-		if CONFIG.LockMouseCenter then
-			UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
-		else
-			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
-		end
-		if CONFIG.CameraPassThroughWalls then
-			player.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Invisicam
-		else
-			player.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Zoom
-		end
-		player.CameraMode = Enum.CameraMode.Classic
-		player.CameraMinZoomDistance = CONFIG.CameraZoom
-		player.CameraMaxZoomDistance = CONFIG.CameraZoom
-		cameraConfigured = true
-	end
-
-	if camera.CameraType ~= Enum.CameraType.Custom then
-		camera.CameraType = Enum.CameraType.Custom
-	end
-	if hum and camera.CameraSubject ~= hum then
-		camera.CameraSubject = hum
-	end
-end
-
-local function releaseCamera()
-	cameraConfigured = false
-	UserInputService.MouseBehavior = Enum.MouseBehavior.Default
-	player.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Zoom
-	player.CameraMinZoomDistance = CONFIG.DefaultMinZoom
-	player.CameraMaxZoomDistance = CONFIG.DefaultMaxZoom
-	if camera.CameraType ~= Enum.CameraType.Custom then
-		camera.CameraType = Enum.CameraType.Custom
-	end
-	local _, hum = getRootAndHumanoid(player.Character)
-	if hum and camera.CameraSubject ~= hum then
-		camera.CameraSubject = hum
-	end
-end
-
-local function setRageEnabled(state)
-	CONFIG.RageEnabled = state
-	isFlicking = false
-	activeFlickTarget = nil
-	lockedTarget = nil
-	savedRootYawCFrame = nil
-
-	local _, hum = getRootAndHumanoid(player.Character)
-	if hum then
-		if CONFIG.RageEnabled then
-			hum.AutoRotate = false
-			applyThirdPersonNoClipCamera(hum, true)
-		else
-			hum.AutoRotate = true
-			releaseCamera()
+local function pickRandomMultipoint(charModel)
+	local availableParts = {}
+	for _, partName in ipairs(BODY_PARTS_POOL) do
+		local part = charModel:FindFirstChild(partName)
+		if part and part:IsA("BasePart") then
+			table.insert(availableParts, part)
 		end
 	end
+
+	if #availableParts == 0 then
+		return nil, Vector3.zero
+	end
+
+	local chosenPart = availableParts[math.random(1, #availableParts)]
+	local halfSize = chosenPart.Size * 0.5 * CONFIG.LegitMultipointScale
+	local localOffset = Vector3.new(
+		(math.random() * 2 - 1) * halfSize.X,
+		(math.random() * 2 - 1) * halfSize.Y,
+		(math.random() * 2 - 1) * halfSize.Z
+	)
+
+	return chosenPart.Name, localOffset
 end
 
-local function updateSpin(root, dt)
-	spinAngle = (spinAngle + CONFIG.SpinSpeed * dt) % (math.pi * 2)
-	local pos = root.Position
-	local vel = CONFIG.SpinPreserveVelocity and root.AssemblyLinearVelocity or nil
-	root.CFrame = CFrame.new(pos) * CFrame.Angles(0, spinAngle, 0)
-	if vel then
-		root.AssemblyLinearVelocity = vel
+local function getClosestFovTarget(allChars)
+	local mousePos = UserInputService:GetMouseLocation()
+	local bestChar = nil
+	local bestDistPx = CONFIG.LegitAimFov
+
+	for _, charModel in ipairs(allChars) do
+		if isValidTargetModel(charModel, CONFIG.LegitAimPlayers, CONFIG.LegitAimNPCs) then
+			local root = charModel:FindFirstChild("HumanoidRootPart")
+			if root then
+				local screenPos, onScreen = camera:WorldToViewportPoint(root.Position)
+				if onScreen and screenPos.Z > 0 then
+					local distPx = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+					if distPx <= bestDistPx then
+						if not CONFIG.LegitAimWallCheck or hasLineOfSight(camera.CFrame.Position, root.Position, charModel) then
+							bestDistPx = distPx
+							bestChar = charModel
+						end
+					end
+				end
+			end
+		end
 	end
+
+	return bestChar
+end
+
+local function updateLegitAimAssist(dt, now, allChars)
+	if not CONFIG.LegitAimEnabled or CONFIG.FlickAimEnabled then
+		legitCurrentTarget = nil
+		return
+	end
+
+	if CONFIG.LegitAimRequireHold and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+		legitCurrentTarget = nil
+		return
+	end
+
+	if not legitCurrentTarget
+		or not isValidTargetModel(legitCurrentTarget, CONFIG.LegitAimPlayers, CONFIG.LegitAimNPCs) then
+		legitCurrentTarget = getClosestFovTarget(allChars)
+		legitNextSwitchTime = 0
+	else
+		local root = legitCurrentTarget:FindFirstChild("HumanoidRootPart")
+		if root then
+			local screenPos, onScreen = camera:WorldToViewportPoint(root.Position)
+			local distPx = (Vector2.new(screenPos.X, screenPos.Y) - UserInputService:GetMouseLocation()).Magnitude
+			if not onScreen or distPx > CONFIG.LegitAimFov * 1.35 then
+				legitCurrentTarget = getClosestFovTarget(allChars)
+				legitNextSwitchTime = 0
+			end
+		end
+	end
+
+	if not legitCurrentTarget then return end
+
+	if now >= legitNextSwitchTime then
+		local partName, offset = pickRandomMultipoint(legitCurrentTarget)
+		if partName then
+			legitCurrentPartName = partName
+			legitCurrentPointOffset = offset
+		end
+		local jitteredDelay = (CONFIG.LegitPointHoldMs / 1000) * (0.8 + math.random() * 0.4)
+		legitNextSwitchTime = now + jitteredDelay
+	end
+
+	local targetPart = legitCurrentTarget:FindFirstChild(legitCurrentPartName)
+		or legitCurrentTarget:FindFirstChild("HumanoidRootPart")
+	if not targetPart then return end
+
+	local baseWorldPos = targetPart.CFrame:PointToWorldSpace(legitCurrentPointOffset)
+
+	local jStr = CONFIG.LegitJitterStrength
+	local jSpd = CONFIG.LegitJitterSpeed
+	local jitterOffset = Vector3.new(
+		math.sin(now * jSpd) * jStr,
+		math.cos(now * (jSpd * 1.37)) * jStr,
+		math.sin(now * (jSpd * 0.83)) * jStr
+	)
+
+	local finalAimPos = baseWorldPos + jitterOffset
+
+	if CONFIG.LegitAimWallCheck and not hasLineOfSight(camera.CFrame.Position, finalAimPos, legitCurrentTarget) then
+		legitNextSwitchTime = 0
+		return
+	end
+
+	local currentCFrame = camera.CFrame
+	local goalCFrame = CFrame.lookAt(currentCFrame.Position, finalAimPos)
+	local alpha = math.clamp(CONFIG.LegitAimSmooth * (dt * 60), 0.01, 1)
+
+	camera.CFrame = currentCFrame:Lerp(goalCFrame, alpha)
 end
 
 local function performClick(customCooldown)
@@ -861,14 +930,55 @@ local function updateTriggerbot(now)
 	end
 end
 
-local function finishFlick(root, hum)
-	if savedRootYawCFrame and root then
-		root.CFrame = CFrame.new(root.Position) * savedRootYawCFrame
+local function applyThirdPersonNoClipCamera(hum, force)
+	if not cameraConfigured or force then
+		if CONFIG.LockMouseCenter then
+			UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+		else
+			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+		end
+		if CONFIG.CameraPassThroughWalls then
+			player.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Invisicam
+		else
+			player.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Zoom
+		end
+		player.CameraMode = Enum.CameraMode.Classic
+		player.CameraMinZoomDistance = CONFIG.CameraZoom
+		player.CameraMaxZoomDistance = CONFIG.CameraZoom
+		cameraConfigured = true
 	end
-	isFlicking = false
-	activeFlickTarget = nil
-	savedRootYawCFrame = nil
-	applyThirdPersonNoClipCamera(hum, true)
+
+	if camera.CameraType ~= Enum.CameraType.Custom then
+		camera.CameraType = Enum.CameraType.Custom
+	end
+	if hum and camera.CameraSubject ~= hum then
+		camera.CameraSubject = hum
+	end
+end
+
+local function releaseCamera()
+	cameraConfigured = false
+	UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+	player.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Zoom
+	player.CameraMinZoomDistance = CONFIG.DefaultMinZoom
+	player.CameraMaxZoomDistance = CONFIG.DefaultMaxZoom
+	if camera.CameraType ~= Enum.CameraType.Custom then
+		camera.CameraType = Enum.CameraType.Custom
+	end
+	local _, hum = getRootAndHumanoid(player.Character)
+	if hum and camera.CameraSubject ~= hum then
+		camera.CameraSubject = hum
+	end
+end
+
+local function updateSpin(root, dt)
+	spinAngle = (spinAngle + CONFIG.SpinSpeed * dt) % (math.pi * 2)
+	local pos = root.Position
+	local vel = CONFIG.SpinPreserveVelocity and root.AssemblyLinearVelocity or nil
+	root.CFrame = CFrame.new(pos) * CFrame.Angles(0, spinAngle, 0)
+	if vel then
+		root.AssemblyLinearVelocity = vel
+	end
 end
 
 local function cleanupCooldowns(now)
@@ -878,6 +988,121 @@ local function cleanupCooldowns(now)
 		if now >= expireTime or not model or not model.Parent then
 			flickCooldowns[model] = nil
 		end
+	end
+end
+
+local function isAnyRageBodyFeatureActive()
+	return CONFIG.FlickAimEnabled or CONFIG.SpinEnabled
+end
+
+local function isAnyCameraFeatureActive()
+	return CONFIG.FlickAimEnabled or CONFIG.ThirdPersonEnabled
+end
+
+local function syncCharacterState()
+	local _, hum = getRootAndHumanoid(player.Character)
+	if not hum then return end
+
+	hum.AutoRotate = not isAnyRageBodyFeatureActive()
+
+	if isAnyCameraFeatureActive() then
+		applyThirdPersonNoClipCamera(hum, true)
+	elseif cameraConfigured then
+		releaseCamera()
+	end
+end
+
+local function setFlickAimEnabled(state)
+	CONFIG.FlickAimEnabled = state
+	if not state then
+		isFlicking = false
+		activeFlickTarget = nil
+		lockedTarget = nil
+		savedRootYawCFrame = nil
+	end
+	syncCharacterState()
+end
+
+local function setSpinEnabled(state)
+	CONFIG.SpinEnabled = state
+	syncCharacterState()
+end
+
+local function setThirdPersonEnabled(state)
+	CONFIG.ThirdPersonEnabled = state
+	syncCharacterState()
+end
+
+local function finishFlick(root, hum)
+	if savedRootYawCFrame and root then
+		root.CFrame = CFrame.new(root.Position) * savedRootYawCFrame
+	end
+	isFlicking = false
+	activeFlickTarget = nil
+	savedRootYawCFrame = nil
+
+	if isAnyCameraFeatureActive() then
+		applyThirdPersonNoClipCamera(hum, true)
+	else
+		releaseCamera()
+	end
+end
+
+local function updateRageMovement(hum, root, dt)
+	if not hum or not root then return end
+
+	local moveDir = hum.MoveDirection
+	local isMoving = moveDir.Magnitude > 0.05
+
+	if CONFIG.BhopEnabled then
+		local state = hum:GetState()
+		local isGrounded = (hum.FloorMaterial ~= Enum.Material.Air)
+			and (state ~= Enum.HumanoidStateType.Jumping)
+			and (state ~= Enum.HumanoidStateType.Freefall)
+
+		if not isMoving and CONFIG.BhopResetOnStop then
+			currentBhopSpeed = CONFIG.BhopMinSpeed
+		end
+
+		if CONFIG.BhopAutoJump and isGrounded and isMoving and UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		end
+
+		if wasGroundedLastFrame and not isGrounded and isMoving then
+			currentBhopSpeed = math.clamp(
+				currentBhopSpeed + CONFIG.BhopIncrement,
+				CONFIG.BhopMinSpeed,
+				CONFIG.BhopMaxSpeed
+			)
+		end
+
+		wasGroundedLastFrame = isGrounded
+	else
+		currentBhopSpeed = CONFIG.BhopMinSpeed
+		wasGroundedLastFrame = true
+	end
+
+	local targetSpeed = nil
+	if CONFIG.SpeedEnabled and CONFIG.BhopEnabled then
+		targetSpeed = math.max(CONFIG.SpeedValue, currentBhopSpeed)
+	elseif CONFIG.SpeedEnabled then
+		targetSpeed = CONFIG.SpeedValue
+	elseif CONFIG.BhopEnabled then
+		targetSpeed = currentBhopSpeed
+	end
+
+	if targetSpeed then
+		speedWasActive = true
+		if CONFIG.SpeedMethod == "CFrame" and isMoving then
+			hum.WalkSpeed = DEFAULT_WALK_SPEED
+			local extraSpeed = math.max(0, targetSpeed - DEFAULT_WALK_SPEED)
+			root.CFrame = root.CFrame + (moveDir.Unit * extraSpeed * dt)
+		else
+			hum.WalkSpeed = targetSpeed
+		end
+	elseif speedWasActive then
+		hum.WalkSpeed = DEFAULT_WALK_SPEED
+		speedWasActive = false
 	end
 end
 
@@ -895,6 +1120,7 @@ RunService.RenderStepped:Connect(function(dt)
 
 	local now = os.clock()
 	cleanupCooldowns(now)
+	updateRageMovement(hum, root, dt)
 
 	if CONFIG.CustomFovEnabled and camera.FieldOfView ~= CONFIG.CustomFov then
 		camera.FieldOfView = CONFIG.CustomFov
@@ -909,30 +1135,23 @@ RunService.RenderStepped:Connect(function(dt)
 	updateESP(allChars, root, now)
 	update2DDrawings(allChars)
 	updateTriggerbot(now)
+	updateLegitAimAssist(dt, now, allChars)
 
-	if not CONFIG.RageEnabled then
-		if cameraConfigured then
-			releaseCamera()
-		end
-		if not hum.AutoRotate then
-			hum.AutoRotate = true
-		end
-		return
+	local needNoAutoRotate = isAnyRageBodyFeatureActive()
+	if hum.AutoRotate == needNoAutoRotate then
+		hum.AutoRotate = not needNoAutoRotate
 	end
 
-	if hum.AutoRotate then
-		hum.AutoRotate = false
-	end
-
-	if isFlicking then
+	if CONFIG.FlickAimEnabled and isFlicking then
 		if now >= flickEndTime or not isAliveCharacter(activeFlickTarget) then
 			if activeFlickTarget and not isAliveCharacter(activeFlickTarget) and lockedTarget == activeFlickTarget then
 				lockedTarget = nil
 			end
 			finishFlick(root, hum)
 		else
+			local tHead = activeFlickTarget:FindFirstChild("Head")
 			local tRoot = activeFlickTarget:FindFirstChild("HumanoidRootPart")
-			if tRoot then
+			if tHead or tRoot then
 				local aimPos = getAimPoint(activeFlickTarget, tRoot)
 				local bodyTarget = Vector3.new(aimPos.X, root.Position.Y, aimPos.Z)
 				root.CFrame = CFrame.lookAt(root.Position, bodyTarget)
@@ -940,36 +1159,49 @@ RunService.RenderStepped:Connect(function(dt)
 				if camera.CameraType ~= Enum.CameraType.Scriptable then
 					camera.CameraType = Enum.CameraType.Scriptable
 				end
-				local camPos = root.Position + Vector3.new(0, CONFIG.FlickCamHeight, 0) + (root.CFrame.LookVector * -CONFIG.FlickCamBackDist)
+				local eyePos = root.Position + Vector3.new(0, 1.5, 0)
+				local camPos = eyePos - ((aimPos - eyePos).Unit * CONFIG.FlickCamBackDist) + Vector3.new(0, CONFIG.FlickCamHeight - 1.5, 0)
 				camera.CFrame = CFrame.lookAt(camPos, aimPos)
 			end
 		end
 		applyFakeLookDown(char)
 		return
+	elseif isFlicking and not CONFIG.FlickAimEnabled then
+		finishFlick(root, hum)
 	end
 
-	applyThirdPersonNoClipCamera(hum, false)
+	if isAnyCameraFeatureActive() then
+		applyThirdPersonNoClipCamera(hum, false)
+	elseif cameraConfigured then
+		releaseCamera()
+	end
 
-	local targetModel, targetRoot = getBestTarget(root, allChars, now)
+	local flickTriggered = false
+	if CONFIG.FlickAimEnabled then
+		local targetModel, targetRoot = getBestTarget(root, allChars, now)
+		if targetModel and targetRoot and isAliveCharacter(targetModel) then
+			savedRootYawCFrame = root.CFrame.Rotation
 
-	if targetModel and targetRoot and isAliveCharacter(targetModel) then
-		savedRootYawCFrame = root.CFrame.Rotation
+			local aimPos = getAimPoint(targetModel, targetRoot)
+			local bodyTarget = Vector3.new(aimPos.X, root.Position.Y, aimPos.Z)
+			root.CFrame = CFrame.lookAt(root.Position, bodyTarget)
 
-		local aimPos = getAimPoint(targetModel, targetRoot)
-		local bodyTarget = Vector3.new(aimPos.X, root.Position.Y, aimPos.Z)
-		root.CFrame = CFrame.lookAt(root.Position, bodyTarget)
+			camera.CameraType = Enum.CameraType.Scriptable
+			local eyePos = root.Position + Vector3.new(0, 1.5, 0)
+			local camPos = eyePos - ((aimPos - eyePos).Unit * CONFIG.FlickCamBackDist) + Vector3.new(0, CONFIG.FlickCamHeight - 1.5, 0)
+			camera.CFrame = CFrame.lookAt(camPos, aimPos)
 
-		camera.CameraType = Enum.CameraType.Scriptable
-		local camPos = root.Position + Vector3.new(0, CONFIG.FlickCamHeight, 0) + (root.CFrame.LookVector * -CONFIG.FlickCamBackDist)
-		camera.CFrame = CFrame.lookAt(camPos, aimPos)
+			performClick(CONFIG.ClickCooldown)
 
-		performClick(CONFIG.ClickCooldown)
+			activeFlickTarget = targetModel
+			flickCooldowns[targetModel] = now + CONFIG.FlickCooldownPerTarget
+			flickEndTime = now + CONFIG.FlickReturnDelay
+			isFlicking = true
+			flickTriggered = true
+		end
+	end
 
-		activeFlickTarget = targetModel
-		flickCooldowns[targetModel] = now + CONFIG.FlickCooldownPerTarget
-		flickEndTime = now + CONFIG.FlickReturnDelay
-		isFlicking = true
-	elseif CONFIG.SpinEnabled then
+	if not flickTriggered and CONFIG.SpinEnabled then
 		updateSpin(root, dt)
 	end
 
@@ -986,19 +1218,9 @@ player.CharacterAdded:Connect(function(char)
 
 	local hum = char:WaitForChild("Humanoid", 3)
 	if hum then
-		if CONFIG.RageEnabled then
-			hum.AutoRotate = false
-			applyThirdPersonNoClipCamera(hum, true)
-		else
-			hum.AutoRotate = true
-			releaseCamera()
-		end
+		syncCharacterState()
 	end
 end)
-
--- ============================================================================
--- СИСТЕМА КОНФИГОВ (С ПОДДЕРЖКОЙ ЦВЕТОВ)
--- ============================================================================
 local CONFIG_FOLDER = "FlickSuiteConfigs"
 local currentConfigName = "default"
 
@@ -1053,7 +1275,7 @@ local function applySerializedConfig(rawJson)
 	end
 
 	FAKE_DOWN_ANGLE_RAD = math.rad(CONFIG.FakeDownAngleDeg)
-	setRageEnabled(CONFIG.RageEnabled)
+	syncCharacterState()
 	cameraConfigured = false
 	return true
 end
@@ -1108,9 +1330,6 @@ local function getSavedConfigNames()
 	return names
 end
 
--- ============================================================================
--- DOLLARWARE UI (5 ВКЛАДОК)
--- ============================================================================
 task.spawn(function()
 	local ok, uiLoader = pcall(function()
 		return loadstring(game:HttpGet('https://raw.githubusercontent.com/topitbopit/dollarware/main/library.lua'))
@@ -1146,17 +1365,17 @@ task.spawn(function()
 			showMinButton = true
 		})
 		do
-			local rageToggle = flickAimSec:addToggle({
-				text = 'Enable Rage Aim',
-				state = CONFIG.RageEnabled
+			local flickToggle = flickAimSec:addToggle({
+				text = 'Enable Flick Aim',
+				state = CONFIG.FlickAimEnabled
 			})
-			rageToggle:bindToEvent('onToggle', function(val)
-				setRageEnabled(val)
+			flickToggle:bindToEvent('onToggle', function(val)
+				setFlickAimEnabled(val)
 			end)
 
-			local rageKey = flickAimSec:addHotkey({ text = 'Rage Hotkey' })
-			rageKey:setHotkey(Enum.KeyCode.LeftAlt)
-			rageKey:linkToControl(rageToggle)
+			local flickKey = flickAimSec:addHotkey({ text = 'Flick Aim Key' })
+			flickKey:setHotkey(Enum.KeyCode.LeftAlt)
+			flickKey:linkToControl(flickToggle)
 
 			flickAimSec:addToggle({ text = 'Target Players', state = CONFIG.TargetPlayers }):bindToEvent('onToggle', function(val)
 				CONFIG.TargetPlayers = val
@@ -1207,9 +1426,17 @@ task.spawn(function()
 			showMinButton = true
 		})
 		do
-			spinSec:addToggle({ text = 'Enable Spinbot', state = CONFIG.SpinEnabled }):bindToEvent('onToggle', function(val)
-				CONFIG.SpinEnabled = val
+			local spinToggle = spinSec:addToggle({
+				text = 'Enable Spinbot',
+				state = CONFIG.SpinEnabled
+			})
+			spinToggle:bindToEvent('onToggle', function(val)
+				setSpinEnabled(val)
 			end)
+
+			local spinKey = spinSec:addHotkey({ text = 'Spinbot Key' })
+			spinKey:setHotkey(Enum.KeyCode.V)
+			spinKey:linkToControl(spinToggle)
 
 			spinSec:addSlider({ text = 'Spin Speed', min = 0, max = 150, step = 1, val = CONFIG.SpinSpeed }, function(val)
 				CONFIG.SpinSpeed = val
@@ -1226,6 +1453,109 @@ task.spawn(function()
 			spinSec:addSlider({ text = 'Fake Down Angle', min = 0, max = 90, step = 1, val = CONFIG.FakeDownAngleDeg }, function(val)
 				CONFIG.FakeDownAngleDeg = val
 				FAKE_DOWN_ANGLE_RAD = math.rad(val)
+			end)
+
+			spinSec:addToggle({ text = 'Force Third Person', state = CONFIG.ThirdPersonEnabled }):bindToEvent('onToggle', function(val)
+				setThirdPersonEnabled(val)
+			end)
+		end
+
+		local moveSec = rageMenu:addSection({
+			text = 'Speed & BunnyHop',
+			side = 'auto',
+			showMinButton = true
+		})
+		do
+			local speedToggle = moveSec:addToggle({
+				text = 'Enable Speed',
+				state = CONFIG.SpeedEnabled
+			})
+			speedToggle:bindToEvent('onToggle', function(val)
+				CONFIG.SpeedEnabled = val
+			end)
+
+			local speedKey = moveSec:addHotkey({ text = 'Speed Key' })
+			speedKey:setHotkey(Enum.KeyCode.Z)
+			speedKey:linkToControl(speedToggle)
+
+			moveSec:addSlider({
+				text = 'Speed Value',
+				min = 16,
+				max = 200,
+				step = 1,
+				val = CONFIG.SpeedValue
+			}, function(val)
+				CONFIG.SpeedValue = val
+			end)
+
+			local speedModeBtn
+			speedModeBtn = moveSec:addButton({
+				text = 'Speed Mode: ' .. CONFIG.SpeedMethod,
+				style = 'small'
+			}, function()
+				CONFIG.SpeedMethod = (CONFIG.SpeedMethod == "WalkSpeed") and "CFrame" or "WalkSpeed"
+				speedModeBtn:setText('Speed Mode: ' .. CONFIG.SpeedMethod)
+			end)
+
+			local bhopToggle = moveSec:addToggle({
+				text = 'Enable BunnyHop',
+				state = CONFIG.BhopEnabled
+			})
+			bhopToggle:bindToEvent('onToggle', function(val)
+				CONFIG.BhopEnabled = val
+				currentBhopSpeed = CONFIG.BhopMinSpeed
+			end)
+
+			local bhopKey = moveSec:addHotkey({ text = 'Bhop Key' })
+			bhopKey:setHotkey(Enum.KeyCode.B)
+			bhopKey:linkToControl(bhopToggle)
+
+			moveSec:addSlider({
+				text = 'Bhop Min Speed',
+				min = 16,
+				max = 100,
+				step = 1,
+				val = CONFIG.BhopMinSpeed
+			}, function(val)
+				CONFIG.BhopMinSpeed = val
+				if CONFIG.BhopMaxSpeed < val then
+					CONFIG.BhopMaxSpeed = val
+				end
+				currentBhopSpeed = math.max(currentBhopSpeed, val)
+			end)
+
+			moveSec:addSlider({
+				text = 'Bhop Max Speed',
+				min = 20,
+				max = 250,
+				step = 1,
+				val = CONFIG.BhopMaxSpeed
+			}, function(val)
+				CONFIG.BhopMaxSpeed = math.max(val, CONFIG.BhopMinSpeed)
+			end)
+
+			moveSec:addSlider({
+				text = 'Gain Per Jump',
+				min = 0.5,
+				max = 20,
+				step = 0.5,
+				val = CONFIG.BhopIncrement
+			}, function(val)
+				CONFIG.BhopIncrement = val
+			end)
+
+			moveSec:addToggle({
+				text = 'Bhop Auto Jump (Space)',
+				state = CONFIG.BhopAutoJump
+			}):bindToEvent('onToggle', function(val)
+				CONFIG.BhopAutoJump = val
+			end)
+
+			moveSec:addToggle({
+				text = 'Reset Speed On Stop',
+				state = CONFIG.BhopResetOnStop
+			}):bindToEvent('onToggle', function(val)
+				CONFIG.BhopResetOnStop = val
 			end)
 		end
 	end
@@ -1277,10 +1607,117 @@ task.spawn(function()
 				CONFIG.TriggerCooldown = val
 			end)
 		end
+
+		local legitAimSec = legitMenu:addSection({
+			text = 'Aim Assist (Multipoint)',
+			side = 'right',
+			showMinButton = true
+		})
+		do
+			local legitAimToggle = legitAimSec:addToggle({
+				text = 'Enable Aim Assist',
+				state = CONFIG.LegitAimEnabled
+			})
+			legitAimToggle:bindToEvent('onToggle', function(val)
+				CONFIG.LegitAimEnabled = val
+			end)
+
+			local legitAimKey = legitAimSec:addHotkey({ text = 'Aim Assist Key' })
+			legitAimKey:setHotkey(Enum.KeyCode.C)
+			legitAimKey:linkToControl(legitAimToggle)
+
+			legitAimSec:addToggle({
+				text = 'Hold RMB to Aim',
+				state = CONFIG.LegitAimRequireHold
+			}):bindToEvent('onToggle', function(val)
+				CONFIG.LegitAimRequireHold = val
+			end)
+
+			legitAimSec:addToggle({
+				text = 'Target Players',
+				state = CONFIG.LegitAimPlayers
+			}):bindToEvent('onToggle', function(val)
+				CONFIG.LegitAimPlayers = val
+			end)
+
+			legitAimSec:addToggle({
+				text = 'Target NPCs',
+				state = CONFIG.LegitAimNPCs
+			}):bindToEvent('onToggle', function(val)
+				CONFIG.LegitAimNPCs = val
+			end)
+
+			legitAimSec:addToggle({
+				text = 'Wall Check',
+				state = CONFIG.LegitAimWallCheck
+			}):bindToEvent('onToggle', function(val)
+				CONFIG.LegitAimWallCheck = val
+			end)
+
+			legitAimSec:addSlider({
+				text = 'FOV Radius (px)',
+				min = 20,
+				max = 500,
+				step = 5,
+				val = CONFIG.LegitAimFov
+			}, function(val)
+				CONFIG.LegitAimFov = val
+			end)
+
+			legitAimSec:addSlider({
+				text = 'Smoothness',
+				min = 0.02,
+				max = 1.0,
+				step = 0.02,
+				val = CONFIG.LegitAimSmooth
+			}, function(val)
+				CONFIG.LegitAimSmooth = val
+			end)
+
+			legitAimSec:addSlider({
+				text = 'Multipoint Scale',
+				min = 0,
+				max = 1.0,
+				step = 0.05,
+				val = CONFIG.LegitMultipointScale
+			}, function(val)
+				CONFIG.LegitMultipointScale = val
+			end)
+
+			legitAimSec:addSlider({
+				text = 'Point Hold Delay (ms)',
+				min = 10,
+				max = 500,
+				step = 5,
+				val = CONFIG.LegitPointHoldMs
+			}, function(val)
+				CONFIG.LegitPointHoldMs = val
+			end)
+
+			legitAimSec:addSlider({
+				text = 'Jitter Strength',
+				min = 0,
+				max = 0.6,
+				step = 0.02,
+				val = CONFIG.LegitJitterStrength
+			}, function(val)
+				CONFIG.LegitJitterStrength = val
+			end)
+
+			legitAimSec:addSlider({
+				text = 'Jitter Speed',
+				min = 5,
+				max = 80,
+				step = 1,
+				val = CONFIG.LegitJitterSpeed
+			}, function(val)
+				CONFIG.LegitJitterSpeed = val
+			end)
+		end
 	end
 
 	-- ========================================================================
-	-- 3. VISUALS (2D Box, HealthBar, Tracers, HeadDot, Chams, Aim Detector)
+	-- 3. VISUALS
 	-- ========================================================================
 	local visualsMenu = window:addMenu({ text = 'Visuals' })
 	do
@@ -1408,17 +1845,17 @@ task.spawn(function()
 		do
 			camSec:addSlider({ text = 'Third Person Zoom', min = 1, max = 50, step = 0.5, val = CONFIG.CameraZoom }, function(val)
 				CONFIG.CameraZoom = val
-				if CONFIG.RageEnabled then cameraConfigured = false end
+				if isAnyCameraFeatureActive() then cameraConfigured = false end
 			end)
 
 			camSec:addToggle({ text = 'Pass Through Walls', state = CONFIG.CameraPassThroughWalls }):bindToEvent('onToggle', function(val)
 				CONFIG.CameraPassThroughWalls = val
-				if CONFIG.RageEnabled then cameraConfigured = false end
+				if isAnyCameraFeatureActive() then cameraConfigured = false end
 			end)
 
 			camSec:addToggle({ text = 'Lock Mouse Center', state = CONFIG.LockMouseCenter }):bindToEvent('onToggle', function(val)
 				CONFIG.LockMouseCenter = val
-				if CONFIG.RageEnabled then cameraConfigured = false end
+				if isAnyCameraFeatureActive() then cameraConfigured = false end
 			end)
 
 			camSec:addSlider({ text = 'Flick Cam Height', min = 0, max = 10, step = 0.2, val = CONFIG.FlickCamHeight }, function(val)
@@ -1450,7 +1887,7 @@ task.spawn(function()
 	end
 
 	-- ========================================================================
-	-- 5. CONFIGS (Отдельная вкладка)
+	-- 5. CONFIGS
 	-- ========================================================================
 	local configsMenu = window:addMenu({ text = 'Configs' })
 	do
